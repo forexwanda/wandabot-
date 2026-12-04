@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deriv Higher + Lower Bot</title>
+<style>
+  :root { --bg:#ffffff; --fg:#14171a; --muted:#6b7480; --card:#f3f5f7; --line:#d9dee3; --accent:#d6293e; --ok:#1a8f4c; --bad:#d6293e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1317; --fg:#e8ecef; --muted:#8b95a1; --card:#192027; --line:#2b343d; --accent:#ff4458; --ok:#3ecf7b; --bad:#ff6b7a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; max-width:560px; margin-inline:auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  p.sub { margin:0 0 14px; color:var(--muted); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  label { display:block; font-size:12px; color:var(--muted); margin-bottom:3px; }
+  input { width:100%; padding:9px; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); font-size:15px; }
+  .full { grid-column:1 / -1; }
+  .row { display:flex; gap:10px; }
+  button { flex:1; padding:12px; border:0; border-radius:10px; font-size:16px; font-weight:600; cursor:pointer; }
+  #startBtn { background:var(--accent); color:#fff; }
+  #stopBtn { background:var(--line); color:var(--fg); }
+  button:disabled { opacity:.5; cursor:default; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; text-align:center; }
+  .stats b { display:block; font-size:17px; }
+  .stats span { font-size:12px; color:var(--muted); }
+  #log { height:240px; overflow-y:auto; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; white-space:pre-wrap; }
+  .warn { font-size:12px; color:var(--muted); }
+</style>
+</head>
+<body>
+<h1>Deriv Higher + Lower</h1>
+<p class="sub">Buys both contracts on the same tick, same stake, then repeats.</p>
+
+<div class="card">
+  <div class="grid">
+    <div class="full"><label>API token (Read + Trade). Use a demo token first</label>
+      <input id="token" type="password" autocomplete="off" placeholder="paste token"></div>
+    <div><label>App ID</label><input id="appId" value="1089" inputmode="numeric"></div>
+    <div><label>Symbol</label><input id="symbol" value="R_100"></div>
+    <div><label>Stake (each side)</label><input id="stake" value="1" inputmode="decimal"></div>
+    <div><label>Duration (ticks)</label><input id="ticks" value="5" inputmode="numeric"></div>
+    <div><label>Higher barrier</label><input id="hb" value="+0.5"></div>
+    <div><label>Lower barrier</label><input id="lb" value="-0.5"></div>
+    <div><label>Profit target</label><input id="tp" value="10" inputmode="decimal"></div>
+    <div><label>Loss limit</label><input id="sl" value="10" inputmode="decimal"></div>
+    <div class="full"><label>Max rounds (0 = unlimited)</label><input id="maxr" value="0" inputmode="numeric"></div>
+  </div>
+</div>
+
+<div class="row" style="margin-bottom:12px">
+  <button id="startBtn">Start</button>
+  <button id="stopBtn" disabled>Stop</button>
+</div>
+
+<div class="card stats">
+  <div><b id="sBal">-</b><span>Balance</span></div>
+  <div><b id="sRounds">0</b><span>Rounds</span></div>
+  <div><b id="sPnl">0.00</b><span>Session P/L</span></div>
+</div>
+
+<div class="card"><div id="log"></div></div>
+<p class="warn">The token stays in this page and goes only to Deriv's WebSocket. Never hard-code a token into a public page. Trading carries risk of loss.</p>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var ws = null, running = false;
+  var cfg = {}, proposals = {}, finished = 0, roundPnl = 0, sessionPnl = 0, rounds = 0, nextTimer = null;
+  var SIDES = ["CALL", "PUT"]; // CALL = Higher, PUT = Lower
+
+  function log(msg) {
+    var el = $("log");
+    el.textContent += new Date().toLocaleTimeString() + "  " + msg + "\n";
+    el.scrollTop = el.scrollHeight;
+  }
+  function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+  function setRunning(on) {
+    running = on;
+    $("startBtn").disabled = on;
+    $("stopBtn").disabled = !on;
+  }
+  function updatePnl() {
+    var el = $("sPnl");
+    el.textContent = sessionPnl.toFixed(2);
+    el.style.color = sessionPnl > 0 ? "var(--ok)" : sessionPnl < 0 ? "var(--bad)" : "";
+    $("sRounds").textContent = rounds;
+  }
+  function stop(reason) {
+    if (nextTimer) { clearTimeout(nextTimer); nextTimer = null; }
+    if (reason) log(reason);
+    setRunning(false);
+    if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+  }
+
+  function startRound() {
+    if (!running) return;
+    proposals = {}; finished = 0; roundPnl = 0;
+    SIDES.forEach(function (side) {
+      send({
+        proposal: 1,
+        amount: cfg.stake,
+        basis: "stake",
+        contract_type: side,
+        currency: cfg.currency,
+        duration: cfg.ticks,
+        duration_unit: "t",
+        symbol: cfg.symbol,
+        barrier: side === "CALL" ? cfg.hb : cfg.lb,
+        passthrough: { side: side }
+      });
+    });
+  }
+
+  function onMessage(ev) {
+    var m = JSON.parse(ev.data);
+    if (m.error) { stop("API error: " + m.error.message); return; }
+    var t = m.msg_type;
+
+    if (t === "authorize") {
+      cfg.currency = m.authorize.currency;
+      $("sBal").textContent = m.authorize.balance;
+      log("Connected: " + m.authorize.loginid + " | balance " + m.authorize.balance + " " + m.authorize.currency);
+      startRound();
+
+    } else if (t === "proposal") {
+      proposals[m.passthrough.side] = m.proposal.id;
+      if (Object.keys(proposals).length === SIDES.length) {
+        log("Buying HIGHER + LOWER now...");
+        SIDES.forEach(function (s) { send({ buy: proposals[s], price: cfg.stake }); });
+      }
+
+    } else if (t === "buy") {
+      log("  opened contract " + m.buy.contract_id + " @ " + m.buy.buy_price);
+      send({ proposal_open_contract: 1, contract_id: m.buy.contract_id, subscribe: 1 });
+
+    } else if (t === "proposal_open_contract") {
+      var poc = m.proposal_open_contract;
+      if (!poc.is_sold) return;
+      if (m.subscription) send({ forget: m.subscription.id });
+      var profit = Number(poc.profit);
+      roundPnl += profit; finished++;
+      log("  " + (poc.contract_type === "CALL" ? "HIGHER" : "LOWER") + " closed: " + (profit >= 0 ? "+" : "") + profit.toFixed(2));
+
+      if (finished === SIDES.length) {
+        rounds++; sessionPnl += roundPnl; updatePnl();
+        log("Round " + rounds + ": " + (roundPnl >= 0 ? "+" : "") + roundPnl.toFixed(2) + " | session " + sessionPnl.toFixed(2));
+        if (sessionPnl >= cfg.tp || sessionPnl <= -cfg.sl) { stop("Session limit reached. Stopped."); return; }
+        if (cfg.maxr && rounds >= cfg.maxr) { stop("Max rounds reached. Stopped."); return; }
+        nextTimer = setTimeout(startRound, 1000);
+      }
+
+    } else if (t === "balance") {
+      $("sBal").textContent = m.balance.balance;
+    }
+  }
+
+  $("startBtn").addEventListener("click", function () {
+    var token = $("token").value.trim();
+    if (!token) { log("Enter your API token first."); return; }
+    cfg = {
+      symbol: $("symbol").value.trim(),
+      stake: Number($("stake").value),
+      ticks: Number($("ticks").value),
+      hb: $("hb").value.trim(),
+      lb: $("lb").value.trim(),
+      tp: Number($("tp").value),
+      sl: Number($("sl").value),
+      maxr: Number($("maxr").value)
+    };
+    if (!(cfg.stake > 0) || !(cfg.ticks > 0)) { log("Stake and ticks must be positive numbers."); return; }
+    sessionPnl = 0; rounds = 0; updatePnl();
+    setRunning(true);
+    ws = new WebSocket("wss://ws.derivws.com/websockets/v3?app_id=" + encodeURIComponent($("appId").value.trim() || "1089"));
+    ws.onopen = function () { send({ authorize: token }); };
+    ws.onmessage = onMessage;
+    ws.onerror = function () { stop("Connection error."); };
+    ws.onclose = function () { if (running) stop("Connection closed."); };
+  });
+
+  $("stopBtn").addEventListener("click", function () {
+    stop("Stopped. Any contracts already open will still settle on Deriv.");
+  });
+})();
+</script>
+</body>
+</html>
